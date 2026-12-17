@@ -77,6 +77,109 @@ print_info()  { echo -e "\033[32m[INFO]\033[0m $*"; }
 print_warn()  { echo -e "\033[33m[WARN]\033[0m $*" >&2; }
 print_error() { echo -e "\033[31m[ERROR]\033[0m $*" >&2; }
 
+
+# apt 统一入口：新机开机 unattended-upgrades 常占 dpkg 锁数十分钟，
+# 用 DPkg::Lock::Timeout 等锁而不是直接报错退出（可用 NEZHA_APT_LOCK_TIMEOUT 调整，默认 1800 秒）
+apt_get() {
+    apt-get -o "DPkg::Lock::Timeout=${NEZHA_APT_LOCK_TIMEOUT:-1800}" "$@"
+}
+
+# 等待 dpkg 锁释放（get.docker.com 等外部脚本内部也会调 apt，提前等锁可避免竞态失败）
+wait_for_dpkg_lock() {
+    local timeout="${NEZHA_APT_LOCK_TIMEOUT:-1800}" waited=0 holder=""
+    command -v fuser >/dev/null 2>&1 || return 0
+    while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do
+        if [[ $waited -eq 0 ]]; then
+            holder=$(fuser /var/lib/dpkg/lock-frontend 2>/dev/null | tr -s ' ' || true)
+            print_warn "dpkg 锁被占用（PID:${holder}，多为 unattended-upgrades 自动更新），等待释放（最长 ${timeout} 秒）..."
+        fi
+        if [[ $waited -ge $timeout ]]; then
+            print_error "等待 dpkg 锁超时（${timeout} 秒），请确认自动更新结束后重试。"
+            return 1
+        fi
+        sleep 10
+        waited=$((waited + 10))
+    done
+    [[ $waited -gt 0 ]] && print_info "dpkg 锁已释放（等待 ${waited} 秒）。"
+    return 0
+}
+
+# 校验备份/迁移包条目：只允许本工具打包的路径，拒绝绝对路径与 .. 穿越，
+# 避免恶意或损坏的包在 tar -C / 解压时覆盖系统任意文件
+validate_bundle_listing() {
+    local listing="$1" entry
+    while IFS= read -r entry; do
+        [[ -z "$entry" ]] && continue
+        case "$entry" in
+            /*|../*|*/../*|*/..)
+                print_error "包中存在不安全路径: $entry，已中止。"
+                return 1
+                ;;
+            opt/|opt/nezha/|opt/nezha/*|etc/|etc/nginx/|etc/nginx/*|root/|root/ssl/|root/ssl/*|tmp/|tmp/nezha-migrate-manifest.txt)
+                ;;
+            *)
+                print_error "包中存在预期外路径: $entry，已中止（只允许 opt/nezha、etc/nginx、root/ssl）。"
+                return 1
+                ;;
+        esac
+    done <<<"$listing"
+    return 0
+}
+
+# 启动恢复出的 nginx 反代（面板容器失败时也要启动，不互相拖累）
+start_restored_nginx() {
+    print_info "启动并配置 nginx..."
+    if ! command -v nginx >/dev/null 2>&1; then
+        print_error "nginx 未安装，反代无法启动（请检查依赖安装日志）。"
+        return 1
+    fi
+    if [[ ! -f /etc/nginx/nginx.conf ]]; then
+        print_warn "未找到 /etc/nginx/nginx.conf（迁移包中无 nginx 配置），跳过反代启动。"
+        return 0
+    fi
+    if nginx -t 2>/dev/null; then
+        print_info "nginx 配置校验通过。"
+    else
+        print_warn "nginx -t 校验失败（可能引用了本机不存在的证书/路径），跳过自动启动，请手动修复。"
+        nginx -t || true
+        print_info "迁移包中的 nginx 配置在 /etc/nginx，证书在 /root/ssl。"
+        return 1
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl enable nginx 2>/dev/null || true
+        systemctl start nginx 2>/dev/null || { print_warn "nginx 启动失败，请手动检查"; return 1; }
+    else
+        nginx -s reload 2>/dev/null || nginx 2>/dev/null || { print_warn "nginx 启动失败，请手动检查"; return 1; }
+    fi
+    return 0
+}
+
+# 拉取 compose 镜像：重试 3 次；ghcr.io 不通时尝试镜像源并 retag 回原名
+pull_compose_images() {
+    local compose="$1" attempt image mirror_image
+    for attempt in 1 2 3; do
+        if $compose pull; then
+            return 0
+        fi
+        print_warn "镜像拉取失败（第 ${attempt}/3 次）。"
+        [[ $attempt -lt 3 ]] && sleep 5
+    done
+    image=$(grep -hoE 'image:[[:space:]]*[^[:space:]]+' docker-compose.yml docker-compose.yaml compose.yml compose.yaml 2>/dev/null | head -1 | awk '{print $2}' || true)
+    if [[ "$image" == ghcr.io/* ]]; then
+        for mirror in ghcr.nju.edu.cn ghcr.dockerproxy.com; do
+            mirror_image="${mirror}/${image#ghcr.io/}"
+            print_info "尝试镜像源拉取: $mirror_image"
+            if docker pull "$mirror_image"; then
+                docker tag "$mirror_image" "$image"
+                print_info "镜像源拉取成功并已 retag 为 $image。"
+                return 0
+            fi
+        done
+    fi
+    print_warn "镜像拉取全部失败，继续尝试用本地已有镜像启动..."
+    return 1
+}
+
 check_root() {
     if [[ $EUID -ne 0 ]]; then
         print_error "此脚本需要 root 权限，请使用 sudo 运行。"
@@ -164,7 +267,13 @@ wait_compose_up() {
     local i
     for ((i = 1; i <= timeout; i++)); do
         if (cd "$BASE" && $compose ps -q 2>/dev/null) | grep -q .; then
-            return 0
+            # 容器存在不等于面板可用：有 curl 时再探活 HTTP，无 curl 才退回容器存在判断
+            if ! command -v curl >/dev/null 2>&1; then
+                return 0
+            fi
+            if curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:8008/ 2>/dev/null; then
+                return 0
+            fi
         fi
         sleep 1
     done
@@ -313,6 +422,10 @@ cleanup_old_backups() {
 # ---------- 核心功能 ----------
 
 install_nezha() {
+    if ! nezha_installed && ls "${BACKUP_DIR}/${BACKUP_PREFIX}"-*.tar.gz >/dev/null 2>&1; then
+        print_warn "检测到 ${BACKUP_DIR} 下有备份包且本机未安装 Nezha：新机恢复请用 import（菜单 7），install 是全新安装、不会恢复备份。"
+        confirm "仍要全新安装（忽略备份）？" || { print_info "已取消，可改用 import 恢复。"; return 0; }
+    fi
     print_info "即将调用官方安装脚本（https://github.com/nezhahq/scripts）"
     print_info "该脚本为交互式，请根据提示完成安装。"
     echo ""
@@ -411,6 +524,9 @@ do_restore() {
         print_error "备份包损坏或不是有效的 gzip tar 文件，已中止恢复。"
         return 1
     fi
+    local listing
+    listing=$(tar -tzf "$restore_file" 2>/dev/null || true)
+    validate_bundle_listing "$listing" || return 1
     print_info "备份包校验通过。"
 
     confirm "确认执行恢复操作（将覆盖现有数据）" || { print_info "已取消恢复。"; return 0; }
@@ -650,7 +766,7 @@ setup_nginx_official_repo() {
             else
                 url_base="http://nginx.org/packages/debian"
             fi
-            apt-get install -y gnupg2 2>/dev/null || apt-get install -y gnupg 2>/dev/null || true
+            apt_get install -y gnupg2 2>/dev/null || apt_get install -y gnupg 2>/dev/null || true
             keyring=/usr/share/keyrings/nginx-archive-keyring.gpg
             list_file=/etc/apt/sources.list.d/nginx.list
             mkdir -p /usr/share/keyrings
@@ -661,13 +777,13 @@ setup_nginx_official_repo() {
                 print_warn "签名键获取失败，改用 trusted=yes 方式添加官方源。"
                 echo "deb [trusted=yes] $url_base $codename nginx" > "$list_file"
             fi
-            if apt-get update -y >/dev/null 2>&1; then
+            if apt_get update -y >/dev/null 2>&1; then
                 print_info "nginx 官方源已配置: $url_base $codename"
                 return 0
             fi
             print_warn "apt update 失败，移除官方源回退发行版源。"
             remove_nginx_official_repo
-            apt-get update -y >/dev/null 2>&1 || true
+            apt_get update -y >/dev/null 2>&1 || true
             return 1
             ;;
         dnf|yum)
@@ -745,7 +861,7 @@ EOF
 try_install_nginx() {
     local use_official="${1:-0}"
     case "$mgr" in
-        apt)      apt-get install -y nginx ;;
+        apt)      apt_get install -y nginx ;;
         dnf)      dnf install -y nginx ;;
         yum)      yum install -y nginx ;;
         apk)
@@ -807,7 +923,7 @@ pkg_install() {
         esac
     done
     case "$mgr" in
-        apt)  DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}" ;;
+        apt)  DEBIAN_FRONTEND=noninteractive apt_get install -y "${pkgs[@]}" ;;
         dnf)  dnf install -y "${pkgs[@]}" ;;
         yum)  yum install -y "${pkgs[@]}" ;;
         apk)  apk add --no-cache "${pkgs[@]}" ;;
@@ -816,18 +932,24 @@ pkg_install() {
 }
 
 # 修复 apt 源健康：禁用"确定性损坏"的源（无 Release 文件等），避免一个失效第三方源
-# 拖垮 apt-get update，进而阻断 docker 等依赖安装。被禁用的文件保留为 *.disabled-by-nezha-toolbox 可恢复。
+# 拖垮 apt_get update，进而阻断 docker 等依赖安装。被禁用的文件保留为 *.disabled-by-nezha-toolbox 可恢复。
 fix_broken_apt_sources() {
     local log=/tmp/nezha-apt-update.log tries=3 repo url files file disabled_any
     while (( tries-- > 0 )); do
-        if apt-get update -qq >"$log" 2>&1; then
+        if apt_get update -qq >"$log" 2>&1; then
             rm -f "$log"
             return 0
+        fi
+        # dpkg 锁占用不是源损坏：等锁释放后重试，不要误判
+        if grep -qiE 'Could not get lock|dpkg.*lock|Unable to lock' "$log"; then
+            print_warn "apt 失败原因是 dpkg 锁被占用（多为自动更新），等待后重试..."
+            wait_for_dpkg_lock || { rm -f "$log"; return 0; }
+            continue
         fi
         # 只处理 "The repository 'xxx' ..." 这类确定性源损坏；网络类瞬时错误不乱动
         repo=$(grep -oE "The repository '[^']+'" "$log" 2>/dev/null | sed "s/The repository '//;s/'$//" | awk '{print $1}' | sort -u || true)
         if [[ -z "$repo" ]]; then
-            print_warn "apt-get update 仍失败（非源配置问题），继续尝试安装..."
+            print_warn "apt_get update 仍失败（非源配置问题），继续尝试安装..."
             rm -f "$log"
             return 0
         fi
@@ -872,6 +994,9 @@ install_common_deps() {
     if ! command -v docker &>/dev/null; then
         print_info "Docker 未安装，使用官方脚本安装（https://get.docker.com）..."
         pkg_install "$mgr" ca-certificates curl 2>/dev/null || true
+        if [[ "$mgr" == "apt" ]]; then
+            wait_for_dpkg_lock || true
+        fi
         if ! curl -fsSL https://get.docker.com | sh; then
             print_error "Docker 安装失败。"
             errors+=("docker")
@@ -1022,6 +1147,7 @@ do_migrate_import() {
         print_error "迁移包中未找到 opt/nezha 目录，可能不是本工具生成的包，已中止导入。"
         return 1
     fi
+    validate_bundle_listing "$listing" || return 1
     print_info "迁移包校验通过。"
 
     # 展示迁移清单（如果有）
@@ -1093,39 +1219,24 @@ do_migrate_import() {
         print_error "未找到 compose 文件（docker-compose.yml 等），无法启动面板。"
         return 1
     fi
-    $compose pull || print_warn "镜像拉取出现异常，继续尝试启动..."
+    pull_compose_images "$compose" || true
+    local container_ok=1
     if ! $compose up -d; then
         print_error "容器启动失败，请检查 docker 与 $BASE/docker-compose.yml"
-        return 1
-    fi
-    if wait_compose_up "$compose" 90; then
-        print_info "Nezha 容器已启动。"
+        container_ok=0
+    elif wait_compose_up "$compose" 90; then
+        print_info "Nezha 容器已启动，面板 HTTP 探活通过。"
     else
-        print_warn "容器启动超时，请手动检查: cd $BASE && $compose logs"
+        print_warn "容器启动超时或面板未响应，请手动检查: cd $BASE && $compose logs"
+        container_ok=0
     fi
 
-    print_info "启动并配置 nginx..."
-    if ! command -v nginx &>/dev/null; then
-        print_error "nginx 未安装，反代无法启动（请检查依赖安装日志）。"
+    # 面板失败不拖累反代：nginx 照常启动，最后再汇总报错
+    local nginx_ok=1
+    start_restored_nginx || nginx_ok=0
+    if [[ $container_ok -eq 0 || $nginx_ok -eq 0 ]]; then
+        print_error "导入未完全成功（容器 ok=${container_ok}，nginx ok=${nginx_ok}），数据已恢复，修好后重跑 import 或手动启动即可。"
         return 1
-    fi
-    if [[ -f /etc/nginx/nginx.conf ]]; then
-        if nginx -t 2>/dev/null; then
-            print_info "nginx 配置校验通过。"
-        else
-            print_warn "nginx -t 校验失败（可能引用了本机不存在的证书/路径），跳过自动启动，请手动修复。"
-            nginx -t || true
-            print_info "迁移包中的 nginx 配置在 /etc/nginx，证书在 /root/ssl。"
-            return 1
-        fi
-        if command -v systemctl &>/dev/null; then
-            systemctl enable nginx 2>/dev/null || true
-            systemctl start nginx 2>/dev/null || print_warn "nginx 启动失败，请手动检查"
-        else
-            nginx -s reload 2>/dev/null || nginx 2>/dev/null || print_warn "nginx 启动失败，请手动检查"
-        fi
-    else
-        print_warn "未找到 /etc/nginx/nginx.conf（迁移包中无 nginx 配置），跳过反代启动。"
     fi
 
     echo ""
@@ -1161,6 +1272,9 @@ menu() {
         echo " 模式  : 非交互 (--yes)"
     fi
     echo " 备份保留: 最近 ${KEEP_BACKUPS} 份"
+    if ! nezha_installed && ls "${BACKUP_DIR}/${BACKUP_PREFIX}"-*.tar.gz >/dev/null 2>&1; then
+        echo " 提示  : 检测到备份包，新机恢复请选择 7) 迁移导入，不要选 1) 安装"
+    fi
 
     echo "================================"
     echo " 1) 安装"
